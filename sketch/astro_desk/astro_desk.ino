@@ -375,6 +375,9 @@ volatile int placeGen = 0;
 volatile bool netHold = false;
 volatile bool netBusy = false;
 volatile int netPend = NET_NONE;
+volatile int packStep = 0;
+volatile int satStep = 0;
+volatile int spaceStep = 0;
 volatile bool homeDirty = false;
 volatile bool skyDirty = false;
 volatile bool satsDirty = false;
@@ -507,8 +510,21 @@ int nWifiScan = 0, wifiScanTop = 0, wifiFocus = 0;
 bool wifiShift = false, wifiSym = false, wifiScanBusy = false, wifiScanWait = false;
 
 static char netBuf[PACK_CAP];
-volatile int blDuty = 10;
-TaskHandle_t blTask = nullptr;
+
+int shadeNum() {
+  if (blLevel <= 0) return 5;
+  if (blLevel == 1) return 6;
+  return 8;
+}
+
+uint16_t shade565(uint16_t c) {
+  int num = shadeNum();
+  if (num >= 8) return c;
+  int r = ((c >> 11) & 31) * num / 8;
+  int g = ((c >> 5) & 63) * num / 8;
+  int b = (c & 31) * num / 8;
+  return (uint16_t)((r << 11) | (g << 5) | b);
+}
 
 void cols() {
   if (dark) {
@@ -536,6 +552,17 @@ void cols() {
     COL_SEA = RGB565(20, 90, 140);
     COL_PINK = RGB565(180, 30, 90);
   }
+  COL_BG = shade565(COL_BG);
+  COL_DIM = shade565(COL_DIM);
+  COL_MID = shade565(COL_MID);
+  COL_HOT = shade565(COL_HOT);
+  COL_TXT = shade565(COL_TXT);
+  COL_WHT = shade565(COL_WHT);
+  COL_UP = shade565(COL_UP);
+  COL_DN = shade565(COL_DN);
+  COL_AMB = shade565(COL_AMB);
+  COL_SEA = shade565(COL_SEA);
+  COL_PINK = shade565(COL_PINK);
 }
 
 void centre(const char *s, int cx, int y) {
@@ -589,6 +616,12 @@ void ch422Bit(int bit, bool on) {
   Wire.write(ch422Io);
   Wire.endTransmission();
 }
+void lcdResetPulse() {
+  ch422Bit(EXIO_LCD_RST, false);
+  delay(20);
+  ch422Bit(EXIO_LCD_RST, true);
+  delay(120);
+}
 void boardIoBegin() {
   Wire.begin(TOUCH_SDA, TOUCH_SCL);
   ch422Write(CH422_WR_SET, 0x01);
@@ -602,35 +635,18 @@ void boardIoBegin() {
   ch422Bit(EXIO_TP_RST, true);
   delay(50);
   pinMode(TOUCH_INT, INPUT);
+  lcdResetPulse();
+  lcdResetPulse();
 }
 void sdMount() {
   ch422Bit(EXIO_SD_CS, true);
   SD_MMC.setPins(12, 11, 13);
   sdOk = SD_MMC.begin("/sdcard", true, false, SDMMC_FREQ_DEFAULT);
 }
-void blPwm(void *) {
-  for (;;) {
-    int duty = blDuty;
-    if (duty >= 10) {
-      ch422Bit(EXIO_LCD_BL, true);
-      vTaskDelay(pdMS_TO_TICKS(20));
-      continue;
-    }
-    if (duty < 1) duty = 1;
-    ch422Bit(EXIO_LCD_BL, true);
-    vTaskDelay(pdMS_TO_TICKS(duty));
-    if (blDuty >= 10) continue;
-    ch422Bit(EXIO_LCD_BL, false);
-    vTaskDelay(pdMS_TO_TICKS(10 - duty));
-  }
-}
 void applyBl() {
   if (!i2cLock) i2cLock = xSemaphoreCreateMutex();
-  if (blLevel <= 0) blDuty = 3;
-  else if (blLevel == 1) blDuty = 6;
-  else blDuty = 10;
-  if (blDuty >= 10) ch422Bit(EXIO_LCD_BL, true);
-  if (!blTask) xTaskCreatePinnedToCore(blPwm, "blpwm", 4096, nullptr, 2, &blTask, 0);
+  ch422Bit(EXIO_LCD_BL, true);
+  cols();
 }
 
 void savePrefs() {
@@ -1633,12 +1649,8 @@ void drawClock() {
 }
 void drawDateLine() {
   gfx->fillRect(80, 104, 640, 26, COL_BG);
+  if (!placeSet || !placeTz[0] || !clockReady()) return;
   gfx->setTextSize(2);
-  if (!placeSet || !placeTz[0] || !clockReady()) {
-    gfx->setTextColor(COL_MID, COL_BG);
-    centre("date follows the place", CX, 108);
-    return;
-  }
   time_t now = time(nullptr);
   struct tm t;
   localtime_r(&now, &t);
@@ -3435,6 +3447,9 @@ void choosePlace(int i) {
   nextPackAt = millis() + 600000UL;
   nextSatAt = millis();
   nextSpaceAt = millis();
+  packStep = 0;
+  satStep = 0;
+  spaceStep = 0;
   netPend = NET_PACK;
   drawHome();
 }
@@ -4260,6 +4275,107 @@ void drawFind() {
   chip(8, 436, 144, 36, "CLEAR", false);
   chip(160, 436, 400, 36, "SPACE", false);
 }
+static void cardMore(const char *name) {
+  if (!name || !name[0]) return;
+  if (!strcmp(name, "Voyager 1")) {
+    cardLine("about 15.7 billion miles from Earth");
+    cardLine("speed about 38,000 mph from the Sun");
+    cardLine("latest: a 2023 computer glitch");
+    cardLine("readable data was back in April 2024");
+    cardLine("gear is shut off to save power");
+    cardLine("next: keep calling into the 2030s");
+    cardLine("no more planet flybys");
+    return;
+  }
+  if (!strcmp(name, "Voyager 2")) {
+    cardLine("about 13 billion miles from Earth");
+    cardLine("speed about 34,000 mph from the Sun");
+    cardLine("latest: a 2023 antenna slip");
+    cardLine("contact was restored that August");
+    cardLine("gear is shut off to save power");
+    cardLine("next: keep calling into the 2030s");
+    cardLine("no more planet flybys");
+    return;
+  }
+  struct MoreLine {
+    const char *name;
+    const char *a;
+    const char *b;
+  };
+  static const MoreLine more[] = {
+      {"Double Cluster", "in Perseus", "a dark sky shows both clusters"},
+      {"Jewel Box", "in the Southern Cross", "only a few million years old"},
+      {"Antennae galaxies", "in Corvus", "the tails are streams of stars"},
+      {"Black Eye galaxy", "also called M64", "the dust band hides part of the disk"},
+      {"Cartwheel galaxy", "in Sculptor", "the ring is a wave of new stars"},
+      {"Centaurus A", "a strong radio galaxy", "a jet comes from the center"},
+      {"Cigar galaxy", "also called M82", "a neighbor of Bode's galaxy"},
+      {"Mice galaxies", "also called NGC 4676", "long tails gave them the name"},
+      {"Needle galaxy", "also called NGC 4565", "in Coma Berenices"},
+      {"NGC 1300", "in Eridanus", "a bar crosses the bright center"},
+      {"Pinwheel galaxy", "also called M101", "about 170,000 light years across"},
+      {"Sculptor galaxy", "a bright southern starburst", "seen nearly edge on"},
+      {"Sombrero galaxy", "also called M104", "a large bright central bulge"},
+      {"Stephans Quintet", "four galaxies are one group", "one in the picture is much closer"},
+      {"Sunflower galaxy", "also called M63", "in Canes Venatici"},
+      {"Tadpole galaxy", "also called Arp 188", "the tail is a long stream of stars"},
+      {"Deimos", "Mars's outer moon", "a dark rocky potato shape"},
+      {"47 Tucanae", "near the Small Magellanic Cloud", ""},
+      {"Omega Centauri", "the brightest globular in the sky", ""},
+      {"Hyakutake", "the tail crossed a large part of the sky", ""},
+      {"ISON", "it did not survive the pass", ""},
+      {"Shoemaker-Levy 9", "the picture is the marks on Jupiter", ""},
+      {"M87", "the imaged black hole is in this galaxy", ""},
+      {"Milky Way", "a barred spiral", ""},
+      {"Ariel", "the brightest moon of Uranus", ""},
+      {"Callisto", "the outer big moon of Jupiter", ""},
+      {"Dione", "two small moons share its orbit", ""},
+      {"Enceladus", "an ocean sits under the south ice", ""},
+      {"Europa", "Europa Clipper is on the way there", ""},
+      {"Ganymede", "it has its own magnetic field", ""},
+      {"Iapetus", "a ridge runs around the equator", ""},
+      {"Io", "the most volcanic body known", ""},
+      {"Mimas", "one crater is a third of its width", ""},
+      {"Miranda", "cliffs rise for several miles", ""},
+      {"Oberon", "the outer big moon of Uranus", ""},
+      {"Phobos", "Mars's inner moon", "may break up in tens of millions of years"},
+      {"Rhea", "Saturn's second largest moon", ""},
+      {"Tethys", "a huge trench crosses this moon", ""},
+      {"Titan", "methane lakes sit on the surface", ""},
+      {"Titania", "the largest moon of Uranus", ""},
+      {"Umbriel", "the darkest big moon of Uranus", ""},
+      {"Butterfly nebula", "also called the Bug nebula", "in Scorpius"},
+      {"Carina nebula", "home of the star Eta Carinae", "far larger than the Orion nebula"},
+      {"Cats Eye nebula", "in Draco", "the rings are older shells of gas"},
+      {"Dumbbell nebula", "also called M27", "in Vulpecula"},
+      {"Flame nebula", "beside Alnitak in Orion's belt", ""},
+      {"Helix nebula", "in Aquarius", "one of the closest such nebulae"},
+      {"Horsehead nebula", "in Orion, near the Flame nebula", ""},
+      {"North America nebula", "the shape looks like that continent", ""},
+      {"Ring nebula", "also called M57", "in Lyra"},
+      {"Rosette nebula", "in Monoceros", "young stars sit in the middle"},
+      {"Southern Ring nebula", "two stars sit in the center", ""},
+      {"Tarantula nebula", "the busiest nearby star nursery", ""},
+      {"Trifid nebula", "dark lanes split it into three", ""},
+      {"Bubble nebula", "the bubble is a few light years wide", ""},
+      {"Eagle nebula", "also called M16", ""},
+      {"Veil nebula", "a piece of the Cygnus Loop", ""},
+      {"Pad 39B", "rebuilt for the SLS rocket", ""},
+      {"3C 273", "in Virgo", ""},
+      {"GOES", "they stay over the equator", ""},
+      {"Syncom", "the first to hover over one spot", ""},
+      {"TIROS-1", "it worked for 78 days", ""},
+      {"Mir", "brought down on purpose", ""},
+      {"Salyut 1", "Soyuz 11 was its only crew", ""},
+      {"Skylab", "three crews lived on it", ""},
+  };
+  for (unsigned i = 0; i < sizeof(more) / sizeof(more[0]); i++) {
+    if (strcmp(name, more[i].name)) continue;
+    cardLine(more[i].a);
+    cardLine(more[i].b);
+    return;
+  }
+}
 void drawCard() {
   page = PG_CARD;
   netHold = false;
@@ -4487,6 +4603,7 @@ void drawCard() {
       if (L.c && L.c[0]) cardLine(L.c);
       if (L.d && L.d[0]) cardLine(L.d);
     }
+    if (P) cardMore(P->name);
   } else
     cardLine("not stored");
   if (!sdOk) cardLine("pictures need the sd card");
@@ -5233,10 +5350,18 @@ static void pullAurora() {
 }
 static bool pullPack(float lat, float lon) {
   int gen = placeGen;
-  bool sky = pullMeteo(lat, lon, gen);
-  if (gen != placeGen || netHold) return false;
+  if (packStep == 0) {
+    bool sky = pullMeteo(lat, lon, gen);
+    if (gen != placeGen || netHold) {
+      packStep = 0;
+      return false;
+    }
+    packStep = 1;
+    return sky;
+  }
   pullAurora();
-  return sky;
+  packStep = 0;
+  return true;
 }
 static bool pullGeo() {
   char enc[140];
@@ -5304,24 +5429,32 @@ static bool pullOneTle(int cat, IssTle *tle) {
 }
 static void pullSats() {
   if (netHold) return;
-  satBusy = true;
+  static int satGot = 0;
   int n = SAT_N < 4 ? SAT_N : 4;
-  int got = 0;
-  for (int i = 0; i < n; i++) {
-    if (netHold) break;
-    IssTle fresh;
-    fresh.ok = false;
-    if (pullOneTle(SATS[i].cat, &fresh)) {
-      satLive[i].tle = fresh;
-      got++;
-    }
+  if (satStep <= 0) {
+    satStep = 0;
+    satGot = 0;
+  }
+  if (satStep >= n) {
+    satStep = 0;
+    return;
+  }
+  satBusy = true;
+  IssTle fresh;
+  fresh.ok = false;
+  if (pullOneTle(SATS[satStep].cat, &fresh)) {
+    satLive[satStep].tle = fresh;
+    satGot++;
   }
   satBusy = false;
-  if (got) {
+  if (netHold) return;
+  satStep++;
+  if (satGot) {
     lastTle = millis();
     satHeavyAt = 0;
     satMoveAt = 0;
   }
+  if (satStep >= n) satStep = 0;
   if (page == PG_SATS) satsDirty = true;
   if (page == PG_HOME) homeDirty = true;
 }
@@ -5511,8 +5644,9 @@ static void takeQuote(const char *buf, const char *end, const char *key, char *o
   while (p < end && (*p == ' ' || *p == '\t')) p++;
   if (p < end && *p == '"') copyQuoted(p, end, out, n, nullptr);
 }
-static void pullSolarMore() {
+static void pullSolarMore(int part) {
   if (netHold) return;
+  if (part == 0) {
   if (httpGetTail("https://services.swpc.noaa.gov/json/goes/primary/xrays-6-hour.json", netBuf, 7000,
                   "application/json", true)) {
     float tmp[8];
@@ -5541,7 +5675,9 @@ static void pullSolarMore() {
       xrayN = n;
     }
   }
-  if (netHold) return;
+  return;
+  }
+  if (part == 1) {
   if (httpGetCap("https://services.swpc.noaa.gov/text/srs.txt", netBuf, PACK_CAP, "text/plain", true)) {
     const char *sec = strstr(netBuf, "Regions with Sunspots");
     if (sec) {
@@ -5611,7 +5747,8 @@ static void pullSolarMore() {
       nSunRegions = n;
     }
   }
-  if (netHold) return;
+  return;
+  }
   if (httpGetTail("https://services.swpc.noaa.gov/products/geospace/propagated-solar-wind-1-hour.json", netBuf, 4000,
                   "application/json", true)) {
     const char *last = nullptr;
@@ -5689,14 +5826,16 @@ static void pullClose() {
 }
 static void pullSpace() {
   if (netHold) return;
+  int step = spaceStep;
   const char *end;
+  if (step == 0) {
   float v = -1;
   if (httpGetCap("https://services.swpc.noaa.gov/products/summary/solar-wind-speed.json", netBuf, PACK_CAP,
                  "application/json", true)) {
     end = netBuf + strlen(netBuf);
     if (jsonNumRange(netBuf, end, "\"proton_speed\":", &v) && v > 50 && v < 2500) windSpeed = (int)(v + 0.5f);
   }
-  if (netHold) return;
+  } else if (step == 1) {
   if (httpGetCap("https://services.swpc.noaa.gov/products/summary/solar-wind-mag-field.json", netBuf, PACK_CAP,
                  "application/json", true)) {
     end = netBuf + strlen(netBuf);
@@ -5705,7 +5844,7 @@ static void pullSpace() {
     if (jsonNumRange(netBuf, end, "\"bz_gsm\":", &bz) && bz > -100 && bz < 100)
       windBz = (int)(bz + (bz >= 0 ? 0.5f : -0.5f));
   }
-  if (netHold) return;
+  } else if (step == 2) {
   if (httpGetCap("https://services.swpc.noaa.gov/json/goes/primary/xray-flares-latest.json", netBuf, PACK_CAP,
                  "application/json", true)) {
     end = netBuf + strlen(netBuf);
@@ -5723,7 +5862,7 @@ static void pullSpace() {
       fmtHm(loc.tm_hour, loc.tm_min, flareAt, sizeof(flareAt));
     }
   }
-  if (netHold) return;
+  } else if (step == 3) {
   if (httpGetCap("https://services.swpc.noaa.gov/products/noaa-scales.json", netBuf, PACK_CAP, "application/json",
                  true)) {
     end = netBuf + strlen(netBuf);
@@ -5771,41 +5910,44 @@ static void pullSpace() {
       }
     }
   }
-  if (netHold) return;
-  if (!httpGetCap("https://services.swpc.noaa.gov/products/noaa-planetary-k-index-forecast.json", netBuf, PACK_CAP,
-                  "application/json", true)) {
-    if (netHold) return;
-    pullSolarMore();
-    if (netHold) return;
-    pullClose();
-    return;
-  }
-  end = netBuf + strlen(netBuf);
-  kpNextN = 0;
-  const char *p = netBuf;
-  while (kpNextN < 8 && (p = strstr(p, "\"observed\":\""))) {
-    char obs[16];
-    if (!copyQuoted(p + 11, end, obs, sizeof(obs), nullptr)) break;
-    if (strcmp(obs, "observed")) {
-      const char *kp = nullptr;
-      int back = 0;
-      for (const char *q = p; q > netBuf && back < 60; q--, back++) {
-        if (!strncmp(q, "\"kp\":", 5)) {
-          kp = q + 5;
-          break;
+  } else if (step == 4) {
+  if (httpGetCap("https://services.swpc.noaa.gov/products/noaa-planetary-k-index-forecast.json", netBuf, PACK_CAP,
+                 "application/json", true)) {
+    end = netBuf + strlen(netBuf);
+    kpNextN = 0;
+    const char *p = netBuf;
+    while (kpNextN < 8 && (p = strstr(p, "\"observed\":\""))) {
+      char obs[16];
+      if (!copyQuoted(p + 11, end, obs, sizeof(obs), nullptr)) break;
+      if (strcmp(obs, "observed")) {
+        const char *kp = nullptr;
+        int back = 0;
+        for (const char *q = p; q > netBuf && back < 60; q--, back++) {
+          if (!strncmp(q, "\"kp\":", 5)) {
+            kp = q + 5;
+            break;
+          }
+        }
+        if (kp) {
+          float k = (float)atof(kp);
+          if (k >= 0 && k <= 9.0f) kpNext[kpNextN++] = (int)(k * 10.0f + 0.5f);
         }
       }
-      if (kp) {
-        float k = (float)atof(kp);
-        if (k >= 0 && k <= 9.0f) kpNext[kpNextN++] = (int)(k * 10.0f + 0.5f);
-      }
+      p += 12;
     }
-    p += 12;
+  }
+  } else if (step == 5) {
+    pullSolarMore(0);
+  } else if (step == 6) {
+    pullSolarMore(1);
+  } else if (step == 7) {
+    pullSolarMore(2);
+  } else {
+    pullClose();
   }
   if (netHold) return;
-  pullSolarMore();
-  if (netHold) return;
-  pullClose();
+  if (step >= 8) spaceStep = 0;
+  else spaceStep = step + 1;
 }
 
 static int verPack(const char *s) {
@@ -6015,7 +6157,6 @@ void netTask(void *) {
           otaKind = 0;
           if (page == PG_ABOUT) otaDirty = true;
         }
-        netBusy = false;
         if (job == NET_PACK && drew && page == PG_HOME) homeDirty = true;
         if (job == NET_PACK && drew && page == PG_CLOUD) cloudDirty = true;
         if (job == NET_GEO && page == PG_PLACE) placeDirty = true;
@@ -6025,6 +6166,7 @@ void netTask(void *) {
         if (job == NET_SPACE && page == PG_HOME) homeDirty = true;
         if (job == NET_SPACE && page == PG_SOLAR) solarDirty = true;
         if (job == NET_SPACE && page == PG_NEO) neoDirty = true;
+        netBusy = false;
       }
     }
     vTaskDelay(pdMS_TO_TICKS(40));
@@ -6046,6 +6188,9 @@ void serviceWifi() {
         nextSatAt = millis();
         nextLaunchAt = millis();
         nextSpaceAt = millis();
+        packStep = 0;
+        satStep = 0;
+        spaceStep = 0;
         netPend = NET_PACK;
       }
     }
@@ -6063,23 +6208,44 @@ void serviceFetch() {
   if (otaBusy || netPend == NET_OTA) return;
   if (!wifiOk || !placeSet || netBusy || netPend || netHold) return;
   if (page == PG_WIFI || page == PG_PLACE || page == PG_SKY || page == PG_SATS || page == PG_SPACE) return;
+  if (page == PG_HOME && homeDirty) return;
+  if (page == PG_LAUNCH && launchDirty) return;
+  if (page == PG_SOLAR && solarDirty) return;
+  if (page == PG_NEO && neoDirty) return;
+  if (page == PG_CLOUD && cloudDirty) return;
+  if (page == PG_CRAFT && crewDirty) return;
   uint32_t now = millis();
+  if (packStep > 0) {
+    netPend = NET_PACK;
+    return;
+  }
   if ((int32_t)(now - nextPackAt) >= 0) {
+    packStep = 0;
     nextPackAt = now + 600000UL;
     netPend = NET_PACK;
     return;
   }
-  if ((int32_t)(now - nextSpaceAt) >= 0) {
-    nextSpaceAt = now + 600000UL;
-    netPend = NET_SPACE;
+  if (satStep > 0) {
+    netPend = NET_SATS;
     return;
   }
   if (!lastTle || now - lastTle > 21600000UL) {
     if ((int32_t)(now - nextSatAt) >= 0) {
+      satStep = 0;
       nextSatAt = now + 1800000UL;
       netPend = NET_SATS;
       return;
     }
+  }
+  if (spaceStep > 0) {
+    netPend = NET_SPACE;
+    return;
+  }
+  if ((int32_t)(now - nextSpaceAt) >= 0) {
+    spaceStep = 0;
+    nextSpaceAt = now + 600000UL;
+    netPend = NET_SPACE;
+    return;
   }
   if (liveClock(nullptr) && (int32_t)(now - nextLaunchAt) >= 0) {
     nextLaunchAt = now + 1800000UL;
@@ -6122,6 +6288,9 @@ void connectWifi() {
   if (wifiSsid[0] == 0) {
     backTo = PG_HOME;
     openWifi();
+    lcdResetPulse();
+    lcdResetPulse();
+    drawWifi();
     return;
   }
   gfx->fillScreen(COL_BG);
@@ -6139,6 +6308,8 @@ void connectWifi() {
     configTime(0, 0, "pool.ntp.org", "time.nist.gov");
     applyPlaceTz();
   }
+  lcdResetPulse();
+  lcdResetPulse();
   if (!placeSet) {
     backTo = PG_HOME;
     placeTyping = true;
@@ -6150,6 +6321,9 @@ void connectWifi() {
     nextSatAt = millis();
     nextLaunchAt = millis();
     nextSpaceAt = millis();
+    packStep = 0;
+    satStep = 0;
+    spaceStep = 0;
     netPend = NET_PACK;
   }
   drawHome();
